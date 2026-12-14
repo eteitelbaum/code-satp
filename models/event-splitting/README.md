@@ -31,5 +31,12 @@ Prompts:
 - A larger model (GPT-4o, Llama-3.1-70B).
 - Two stages: first decide whether a report has more than one incident, tuned for precision; then split only those.
 - Look at the 61 single-incident reports v2 split. Some may be coder under-splits rather than model errors (#29).
+- **Actor-first prompt, after Halterman et al.'s question-answering step (the "bag of tricks" paper in `literature/`).** The coders' split rule is mostly about who acted: about 290 of the 397 reports are two sides of one encounter. So instead of asking for a list of incidents at once, ask in steps:
+  1. Who carried out an action in this report? List each acting side (Maoists, Security Forces, unclear exchange of fire, another armed group), each with the words that show it.
+  2. What did each side do, and where?
+  3. Split only when there is more than one acting side, or the same side acted in different districts; otherwise keep one incident.
+  - Halterman asks questions for each event type ("Who held the demonstration?"). Asking for each acting side matches SATP's rule of one perpetrator per row.
+  - **The risk is over-splitting.** Most single-incident reports also name two sides, as actor and target ("SFs killed two Maoists"). Step 1 has to separate the side that acted from the side acted upon. Score it first on the single-incident reports.
+  - Our perpetrator classifier could help as a check: a report whose perpetrator probabilities are split between Maoist and Security may be a two-sided report.
 
 Responses and per-report counts are kept outside the repository (`~/Documents/satp-event-splitting/`), since they hold SATP text.
