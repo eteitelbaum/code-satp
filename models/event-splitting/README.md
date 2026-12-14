@@ -39,4 +39,24 @@ Prompts:
   - **The risk is over-splitting.** Most single-incident reports also name two sides, as actor and target ("SFs killed two Maoists"). Step 1 has to separate the side that acted from the side acted upon. Score it first on the single-incident reports.
   - Our perpetrator classifier could help as a check: a report whose perpetrator probabilities are split between Maoist and Security may be a two-sided report.
 
+## Second test, December 14, 2026: actor-first prompt and larger models
+
+- **v3, actor first** (after Halterman et al.): the model first lists each side that *carried out* an action, in the coders' sense (surrendering cadres are the Maoist side; arrests and seizures are Security; an exchange of fire with no stated initiator is Unknown), with the words that show it and the districts; then one incident per acting side, district and event. A 40-report pilot showed an attack followed by a gun battle split into the attacker plus Unknown, and "SFs recovered planted IEDs" split (coded as one Maoist bombing; v2's own example said to split it).
+- **v4:** v3 plus: an exchange of fire is one action by one side; no planted-bomb example; split only when clearly separate, and one incident when in doubt.
+- **Fresh single-incident reports:** v2–v4 were written after reading misses in the first sample, so v4 was also scored on 400 single-incident reports never looked at (`--singles fresh`, seed 43).
+
+| v4, full sample | GPT-4.1 | GPT-5.4-mini (reasoning low) |
+|---|---|---|
+| Multi-incident reports with the right count | 56% | 51% |
+| Single-incident reports left whole, original 400 | 92% | 92% |
+| Single-incident reports left whole, fresh 400 | 90% | 92% |
+| Right at a 4% multi-incident rate (fresh) | 88% | 90% |
+| Coder rows matched (perpetrator, action, district) | 84% | 84% |
+
+GPT-5.5 and GPT-4.1 looked better on the 40-report pilot (91% left whole) than on the full samples, so the pilot was too small to judge. GPT-5.5 was not run in full (about $16 at $5/$30 per million tokens, for no gain in the pilot).
+
+**Keeping only clear-cut splits** (from the saved answers, no new calls): accepting a split only when the pieces are in different districts leaves 98–99% of single-incident reports whole but gets only 14–17% of multi-incident reports right (95% overall); only when the report's wording signals it ("separate", "in another incident", ...) leaves 99–100% whole and gets 9% (96%, a tie with not splitting).
+
+**Conclusion, December 14: still not worth it; code each SATP entry whole.** Every variant is at or below the 96% from leaving reports whole. Some "over-splits" are probably coder under-splits (one report says "in two separate incidents" but was coded as one; #29), which a review of the single-incident splits could settle. Reports that come back with no incident (a truncated summary) should be kept whole. Cost of this round: about $9.
+
 Responses and per-report counts are kept outside the repository (`~/Documents/satp-event-splitting/`), since they hold SATP text.

@@ -33,13 +33,20 @@ from openai import OpenAI
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="gpt-4o-mini")
-ap.add_argument("--prompt", choices=["v1", "v2"], default="v2",
-                help="v1: the manual's rule; v2: plus one perpetrator per incident (the coders' practice, #4)")
+ap.add_argument("--prompt", choices=["v1", "v2", "v3", "v4"], default="v4",
+                help="v1: the manual's rule; v2: plus one perpetrator per incident (the coders' practice, #4); "
+                     "v3: actor first: list the acting sides, then one incident per side, district and event; "
+                     "v4: v3 with an exchange of fire as one incident, no planted-bomb example, one when in doubt")
 ap.add_argument("--n-single", type=int, default=400)
+ap.add_argument("--singles", choices=["original", "fresh"], default="original",
+                help="original: the 400 single-incident reports of the first test; fresh: 400 others, "
+                     "never looked at while writing prompts")
+ap.add_argument("--reasoning", default="low", help="reasoning effort for reasoning models (gpt-5.x, o-series)")
 ap.add_argument("--limit", type=int, help="only the first N reports of the shuffled sample")
 ap.add_argument("--out", type=Path, default=Path("~/Documents/satp-event-splitting"))
 args = ap.parse_args()
-OUT = args.out.expanduser() / f"{args.model}-{args.prompt}"
+OUT = args.out.expanduser() / (f"{args.model}-{args.prompt}" + ("-fresh" if args.singles == "fresh" else ""))
+REASONING = args.model.startswith(("gpt-5", "o1", "o3", "o4"))
 (OUT / "responses").mkdir(parents=True, exist_ok=True)
 
 if "OPENAI_API_KEY" not in os.environ:
@@ -61,7 +68,9 @@ distinct = multi.drop_duplicates(coded)
 expected = distinct.groupby("incident_summary").size()
 single = pd.read_csv("data/satp_clean.csv", usecols=["incident_summary"])
 single = single[~single.incident_summary.isin(multi.incident_summary)].drop_duplicates()
-single = single.sample(args.n_single, random_state=42)
+first = single.sample(args.n_single, random_state=42)
+single = first if args.singles == "original" else \
+    single.drop(first.index).sample(args.n_single, random_state=43)
 sample = pd.concat([
     pd.DataFrame({"text": expected.index, "group": "multi", "expected": expected.values}),
     pd.DataFrame({"text": single.incident_summary.values, "group": "single", "expected": 1}),
@@ -94,7 +103,49 @@ EXTRA = {
            "seizure), or an exchange of fire followed by arrests (two incidents: Unknown armed assault; Security "
            "arrest).\n"),
 }
-SYSTEM = SYSTEM.replace("{extra}", EXTRA[args.prompt])
+SYSTEM = SYSTEM.replace("{extra}", EXTRA.get(args.prompt, ""))
+
+# v3: actor first (after Halterman et al.'s question-answering step). The model first lists who
+# carried out an action, in the coders' sense, then groups the actions into incidents.
+SYSTEM_V3 = """You code reports from the South Asia Terrorism Portal (SATP) on India's Maoist insurgency into incidents, following the project's coding manual. Most reports describe exactly one incident. Work in two steps.
+
+STEP 1. Acting sides. List each side that CARRIED OUT an action in the report, with the words that show it and the district(s) where it acted. Sides, as the coders use them:
+- Maoist: Maoist cadres attacked, killed, bombed, kidnapped or damaged property; ALSO Maoist cadres who surrendered (a surrender is an action by the cadres who surrender).
+- Security: police or security forces arrested someone, seized or recovered weapons, explosives, cash or goods, or attacked first in an operation the report attributes to them (e.g., "SFs killed two Maoists").
+- Unknown: an exchange of fire or "encounter" where the report does not make clear who started it.
+- Non-Maoist Armed Group: another armed group acted.
+A side that was only acted upon is NOT an acting side: in "SFs killed two Maoists" only Security acted; in "Maoists killed a villager" only Maoist acted; in "police arrested a cadre" only Security acted. Background statements (announcements, policies, earlier events mentioned only as context) are not actions.
+
+STEP 2. Incidents. One incident = one acting side's actions in one district during one event:
+- A side's several actions during the same event and district are ONE incident (e.g., Maoists attacked a police station and burned vehicles; SFs arrested a cadre and recovered his pistol).
+- Different acting sides are separate incidents, even within one encounter (e.g., an exchange of fire, then SFs recovered weapons at the site: one Unknown armed assault and one Security seizure; Maoists planted a landmine that SFs later found and defused: one Maoist bombing and one Security seizure).
+- The same side acting in different districts, or in clearly separate events (different places or times reported as separate happenings), are separate incidents.
+- If only one side acted, in one district, in one event, return ONE incident.
+
+For each incident give:
+- text: the exact words of the report that describe it, copied verbatim (one passage; it may be a whole sentence or several)
+- perpetrator: the acting side
+- actions: one or more of Armed Assault, Hijacking/Kidnapping, Bombing, Facility/Infrastructure Attack, Surrender, Arrest, Seizure, in the order reported
+- district: the district where it happened, as written in the report, or null if not stated"""
+# v4: from the 40-report pilot of v3 (December 14): an attack followed by a gun battle was split into
+# the attacker's incident plus an Unknown one, and "SFs recovered planted IEDs" was split, which the
+# coders coded as one Maoist bombing; so one exchange of fire is one incident, the planted-bomb example
+# goes, and the default is one incident when in doubt
+SYSTEM_V4 = SYSTEM_V3.replace(
+    "- Unknown: an exchange of fire or \"encounter\" where the report does not make clear who started it.",
+    "- Unknown: an exchange of fire or \"encounter\" where the report does not make clear who started it.\n"
+    "An exchange of fire is ONE action by ONE side: the side the report says attacked or opened fire first, "
+    "or Unknown if it does not say. Never list both a side and Unknown for the same exchange of fire; a gun "
+    "battle that follows one side's attack is part of that attack.").replace(
+    "; Maoists planted a landmine that SFs later found and defused: one Maoist bombing and one Security seizure)",
+    ")").replace(
+    "- If only one side acted, in one district, in one event, return ONE incident.",
+    "- If only one side acted, in one district, in one event, return ONE incident.\n"
+    "- Split only when the report clearly describes separate actions by different sides, or separate events. "
+    "When in doubt, return ONE incident: most reports describe exactly one.")
+assert SYSTEM_V4.count("Never list both") == 1 and "landmine" not in SYSTEM_V4 and "When in doubt" in SYSTEM_V4
+if args.prompt in ("v3", "v4"):
+    SYSTEM = SYSTEM_V3 if args.prompt == "v3" else SYSTEM_V4
 
 SCHEMA = {
     "name": "incidents",
@@ -117,6 +168,18 @@ SCHEMA = {
     },
 }
 
+if args.prompt in ("v3", "v4"):  # acting sides first, so the model reasons before it splits
+    SCHEMA["schema"]["required"] = ["acting_sides", "incidents"]
+    SCHEMA["schema"]["properties"] = {
+        "acting_sides": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["side", "evidence", "districts"],
+            "properties": {"side": {"type": "string", "enum": PERPETRATORS},
+                           "evidence": {"type": "string"},
+                           "districts": {"type": "array", "items": {"type": "string"}}}}},
+        "incidents": SCHEMA["schema"]["properties"]["incidents"],
+    }
+
 client = OpenAI()
 
 
@@ -124,13 +187,15 @@ def call(row):
     path = OUT / "responses" / f"{row.report_id}.json"
     if path.exists():
         return json.loads(path.read_text())
+    settings = {"reasoning_effort": args.reasoning} if REASONING else {"temperature": 0}
     r = client.chat.completions.create(
-        model=args.model, temperature=0,
+        model=args.model, **settings,
         response_format={"type": "json_schema", "json_schema": SCHEMA},
         messages=[{"role": "system", "content": SYSTEM},
                   {"role": "user", "content": f"Report:\n{row.text}"}],
     )
-    out = {"incidents": json.loads(r.choices[0].message.content)["incidents"],
+    content = json.loads(r.choices[0].message.content)
+    out = {"incidents": content["incidents"], "acting_sides": content.get("acting_sides"),
            "usage": {"input": r.usage.prompt_tokens, "output": r.usage.completion_tokens}}
     path.write_text(json.dumps(out, indent=1))
     return out
@@ -162,7 +227,7 @@ def match_rows(rows, incidents):
 
 
 quotes = [norm(inc["text"]) in norm(text) for text, r in zip(sample.text, responses) for inc in r["incidents"]]
-result = {"model": args.model, "prompt": args.prompt, "reports": len(sample)}
+result = {"model": args.model, "prompt": args.prompt, "singles": args.singles, "reports": len(sample)}
 for group in ("multi", "single"):
     g = sample[sample.group == group]
     result[group] = {
@@ -191,6 +256,9 @@ result["multi_right_count_rows"] = {
     "matched_first_action": round(tot[2] / max(n_rows, 1), 3),
     "matched_district": round(tot[3] / max(n_rows, 1), 3),
 }
+# what counts in practice: about 4% of SATP reports are multi-incident (397 of ~10,300),
+# so leaving every report whole is right for about 96%
+result["right_at_4pct_multi"] = round(0.96 * result["single"]["count_right"] + 0.04 * result["multi"]["count_right"], 3)
 result["quotes_verbatim"] = round(sum(quotes) / max(len(quotes), 1), 3)
 tokens = [sum(r.get("usage", {}).get(k, 0) for r in responses) for k in ("input", "output")]
 result["tokens"] = {"input": tokens[0], "output": tokens[1]}
