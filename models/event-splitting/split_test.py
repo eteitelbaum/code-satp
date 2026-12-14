@@ -1,0 +1,200 @@
+"""Preliminary test: can an LLM split an SATP report into the incidents the coders coded? (#4)
+
+Reports: the 397 that coders coded as more than one incident (data/satp_duplicates.csv,
+808 rows) plus a random 400 single-incident reports (data/satp_clean.csv), shuffled
+together so the model cannot tell them apart. Expected count for a multi-incident
+report = its distinct coded rows (rows identical on every coded field count once).
+
+The prompt states the coding manual's rule (documentation/Coding Manual_SATP Feb 2018.docx,
+"News Reports with Multiple Events"). The model returns a list of incidents, each with
+the exact text that reports it, perpetrator, actions and district.
+
+Scores: number of incidents right (multi and single); for multi-incident reports with the
+right count, how many coder rows have a matching incident (same perpetrator, coder's
+first action among the model's actions, same district); quotes found in the report.
+
+Usage (from the repository root; OPENAI_API_KEY in the environment or ~/.Renviron):
+    python models/event-splitting/split_test.py              # all 797 reports
+    python models/event-splitting/split_test.py --limit 20   # quick look
+Responses are cached in --out (default ~/Documents/satp-event-splitting, outside the
+repository: it holds SATP text), so reruns only call the API for missing reports.
+"""
+
+import argparse
+import itertools
+import json
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pandas as pd
+from openai import OpenAI
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model", default="gpt-4o-mini")
+ap.add_argument("--prompt", choices=["v1", "v2"], default="v2",
+                help="v1: the manual's rule; v2: plus one perpetrator per incident (the coders' practice, #4)")
+ap.add_argument("--n-single", type=int, default=400)
+ap.add_argument("--limit", type=int, help="only the first N reports of the shuffled sample")
+ap.add_argument("--out", type=Path, default=Path("~/Documents/satp-event-splitting"))
+args = ap.parse_args()
+OUT = args.out.expanduser() / f"{args.model}-{args.prompt}"
+(OUT / "responses").mkdir(parents=True, exist_ok=True)
+
+if "OPENAI_API_KEY" not in os.environ:
+    renv = Path("~/.Renviron").expanduser()
+    for line in renv.read_text().splitlines() if renv.exists() else []:
+        if line.startswith("OPENAI_API_KEY="):
+            os.environ["OPENAI_API_KEY"] = line.split("=", 1)[1].strip().strip("\"'")
+
+ACTIONS = {"Armed Assault": "Armed Assault", "Hijacking/Kidnapping": "Hijacking/Kidnapping",
+           "Bombing": "Bombing", "Facility/Infrastructure Attack": "Facility/Infrastructure Attack",
+           "Surrender": "Surrender", "Arrest": "Arrest",
+           "Seizure of Money, Weapons, Property etc": "Seizure"}
+PERPETRATORS = ["Maoist", "Security", "Unknown", "Non-Maoist Armed Group"]
+
+# --- sample ---
+multi = pd.read_csv("data/satp_duplicates.csv")
+coded = [c for c in multi.columns if c not in ("incident_number", "dupe_count", "longitude", "latitude")]
+distinct = multi.drop_duplicates(coded)
+expected = distinct.groupby("incident_summary").size()
+single = pd.read_csv("data/satp_clean.csv", usecols=["incident_summary"])
+single = single[~single.incident_summary.isin(multi.incident_summary)].drop_duplicates()
+single = single.sample(args.n_single, random_state=42)
+sample = pd.concat([
+    pd.DataFrame({"text": expected.index, "group": "multi", "expected": expected.values}),
+    pd.DataFrame({"text": single.incident_summary.values, "group": "single", "expected": 1}),
+]).sample(frac=1, random_state=42).reset_index(drop=True)
+sample["report_id"] = [f"r{i:03d}" for i in range(len(sample))]
+if args.limit:
+    sample = sample.head(args.limit)
+
+# --- prompt ---
+SYSTEM = """You code reports from the South Asia Terrorism Portal (SATP) on India's Maoist insurgency into incidents, following the project's coding manual.
+
+A report can describe one incident or several. The manual's rule:
+- Attacks by Maoists in two different districts on the same day are separate incidents.
+- An attack by Maoists and a separate security operation that led to arrests, on the same day and in the same district, are separate incidents.
+- An attack that included several actions (for example an assault on a police station and burning police vehicles) is ONE incident with several actions, because the actions were carried out during the same attack.
+Think carefully about whether the report describes separate events or several actions within the same event. Most reports describe one incident.
+{extra}
+For each incident give:
+- text: the exact words of the report that describe it, copied verbatim (one passage; it may be a whole sentence or several)
+- perpetrator: Maoist, Security, Unknown (the report does not make clear who initiated the violence, e.g. an exchange of fire), or Non-Maoist Armed Group
+- actions: one or more of Armed Assault, Hijacking/Kidnapping, Bombing, Facility/Infrastructure Attack, Surrender, Arrest, Seizure (a security operation that seized weapons, cash or other goods), in the order reported
+- district: the district where it happened, as written in the report, or null if not stated
+
+Background statements (announcements, policies, earlier events mentioned only as context) are not incidents."""
+EXTRA = {
+    "v1": "",
+    "v2": ("- Each incident has exactly one perpetrator. When the report describes actions by different sides, "
+           "code each side's actions as a separate incident, even within one encounter: for example, Maoists "
+           "plant a landmine and Security Forces later recover detonators (two incidents: Maoist bombing; Security "
+           "seizure), or an exchange of fire followed by arrests (two incidents: Unknown armed assault; Security "
+           "arrest).\n"),
+}
+SYSTEM = SYSTEM.replace("{extra}", EXTRA[args.prompt])
+
+SCHEMA = {
+    "name": "incidents",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["incidents"],
+        "properties": {"incidents": {"type": "array", "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["text", "perpetrator", "actions", "district"],
+            "properties": {
+                "text": {"type": "string"},
+                "perpetrator": {"type": "string", "enum": PERPETRATORS},
+                "actions": {"type": "array", "items": {"type": "string", "enum": sorted(set(ACTIONS.values()))}},
+                "district": {"type": ["string", "null"]},
+            },
+        }}},
+    },
+}
+
+client = OpenAI()
+
+
+def call(row):
+    path = OUT / "responses" / f"{row.report_id}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    r = client.chat.completions.create(
+        model=args.model, temperature=0,
+        response_format={"type": "json_schema", "json_schema": SCHEMA},
+        messages=[{"role": "system", "content": SYSTEM},
+                  {"role": "user", "content": f"Report:\n{row.text}"}],
+    )
+    out = {"incidents": json.loads(r.choices[0].message.content)["incidents"],
+           "usage": {"input": r.usage.prompt_tokens, "output": r.usage.completion_tokens}}
+    path.write_text(json.dumps(out, indent=1))
+    return out
+
+
+with ThreadPoolExecutor(8) as pool:
+    responses = list(pool.map(call, sample.itertuples()))
+sample["predicted"] = [len(r["incidents"]) for r in responses]
+
+
+# --- scoring ---
+def norm(s):
+    return re.sub(r"[^a-z0-9]+", " ", str(s).lower()).strip()
+
+
+def match_rows(rows, incidents):
+    """Best one-to-one pairing of coder rows with model incidents; counts of matches."""
+    best = (0, 0, 0, 0)
+    for perm in itertools.permutations(range(len(incidents)), len(rows)):
+        p = a = dist = allthree = 0
+        for (_, row), j in zip(rows.iterrows(), perm):
+            inc = incidents[j]
+            ok_p = inc["perpetrator"] == row.perpetrator
+            ok_a = ACTIONS.get(row.first_action) in inc["actions"]
+            ok_d = bool(inc["district"]) and norm(row.district) in norm(inc["district"])
+            p, a, dist, allthree = p + ok_p, a + ok_a, dist + ok_d, allthree + (ok_p and ok_a and ok_d)
+        best = max(best, (allthree, p, a, dist))
+    return best
+
+
+quotes = [norm(inc["text"]) in norm(text) for text, r in zip(sample.text, responses) for inc in r["incidents"]]
+result = {"model": args.model, "prompt": args.prompt, "reports": len(sample)}
+for group in ("multi", "single"):
+    g = sample[sample.group == group]
+    result[group] = {
+        "reports": len(g),
+        "count_right": round(float((g.predicted == g.expected).mean()), 3),
+        "too_few": int((g.predicted < g.expected).sum()),
+        "too_many": int((g.predicted > g.expected).sum()),
+        "none": int((g.predicted == 0).sum()),
+        "crosstab_expected_by_predicted": {f"{e}": {f"{p}": int(n) for p, n in s.items()}
+                                           for e, s in g.groupby("expected").predicted.value_counts().unstack(fill_value=0).iterrows()},
+    }
+
+# multi-incident reports with the right count: do the incidents match the coders' rows?
+tot = [0, 0, 0, 0]
+n_rows = 0
+for row, r in zip(sample.itertuples(), responses):
+    if row.group != "multi" or row.predicted != row.expected:
+        continue
+    rows = distinct[distinct.incident_summary == row.text]
+    tot = [t + m for t, m in zip(tot, match_rows(rows, r["incidents"]))]
+    n_rows += len(rows)
+result["multi_right_count_rows"] = {
+    "coder_rows": n_rows,
+    "matched_perpetrator_action_district": round(tot[0] / max(n_rows, 1), 3),
+    "matched_perpetrator": round(tot[1] / max(n_rows, 1), 3),
+    "matched_first_action": round(tot[2] / max(n_rows, 1), 3),
+    "matched_district": round(tot[3] / max(n_rows, 1), 3),
+}
+result["quotes_verbatim"] = round(sum(quotes) / max(len(quotes), 1), 3)
+tokens = [sum(r.get("usage", {}).get(k, 0) for r in responses) for k in ("input", "output")]
+result["tokens"] = {"input": tokens[0], "output": tokens[1]}
+
+(OUT / "scores.json").write_text(json.dumps(result, indent=2))
+sample.drop(columns="text").to_csv(OUT / "counts.csv", index=False)
+print(json.dumps(result, indent=2))
