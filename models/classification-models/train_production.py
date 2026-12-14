@@ -340,7 +340,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--task", required=True, choices=["perpetrator", "action-type", "target-type"])
     ap.add_argument("--out", required=True, help="folder for the outputs; a subfolder per task is made")
-    ap.add_argument("--epochs", type=int, default=2, help="training epochs (the paper: 2)")
+    # Epochs also set the learning-rate schedule: the Trainer decays the rate linearly to 0 over
+    # epochs x steps per epoch, so epoch 2 of a 5-epoch run is not the same model as a 2-epoch run.
+    ap.add_argument("--epochs", type=int, default=2,
+                    help="training epochs (the paper: 2); also sets the length of the linear learning-rate decay")
     ap.add_argument("--patience", type=int, default=None,
                     help="stop after this many epochs without a better validation score (default: no early stopping)")
     ap.add_argument("--smoke", action="store_true", help=f"quick CPU check with {SMOKE_MODEL} on a few rows")
