@@ -129,8 +129,9 @@ years_wanted = {m[:4] for m in months}
 active = {}  # slug -> years with entries, within the range
 for i, slug in enumerate(sorted(districts), 1):
     html = fetch(f"{BASE}-{slug}", OUT / "pages" / "district-main" / f"{slug}.html") or ""
-    # the "Timeline- YYYY" links list the years with entries (lowercase month, e.g. ...-sukma-jan-2012)
-    years = set(re.findall(rf"india-maoistinsurgency-{re.escape(slug)}-[a-z]{{3}}-(\d{{4}})", html, flags=re.I))
+    # the "Timeline- YYYY" links list the years with entries; the month links on every page
+    # cover the current year whether or not the district has entries, so they are not used
+    years = set(re.findall(r"Timeline- (\d{4})", html))
     if years & years_wanted:
         active[slug] = sorted(years & years_wanted)
     if i % 50 == 0:
