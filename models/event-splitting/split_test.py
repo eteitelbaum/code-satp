@@ -1,8 +1,10 @@
 """Preliminary test: can an LLM split an SATP report into the incidents the coders coded? (#4)
 
 Reports: the 397 that coders coded as more than one incident (data/satp_duplicates.csv,
-808 rows) plus a random 400 single-incident reports (data/satp_clean.csv), shuffled
-together so the model cannot tell them apart. Expected count for a multi-incident
+808 rows) plus 400 single-incident reports (data/satp_clean.csv), shuffled together so the
+model cannot tell them apart. Two samples, differing only in the single-incident reports:
+--singles original (default) draws them with seed 42; --singles fresh draws 400 others
+(seed 43), never read while writing the prompts. Expected count for a multi-incident
 report = its distinct coded rows (rows identical on every coded field count once).
 
 The prompt states the coding manual's rule (documentation/Coding Manual_SATP Feb 2018.docx,
@@ -16,6 +18,10 @@ first action among the model's actions, same district); quotes found in the repo
 Usage (from the repository root; OPENAI_API_KEY in the environment or ~/.Renviron):
     python models/event-splitting/split_test.py              # all 797 reports
     python models/event-splitting/split_test.py --limit 20   # quick look
+    python models/event-splitting/split_test.py --model meta-llama/Llama-3.3-70B-Instruct --provider coreweave \
+        --schema-in-prompt --max-tokens 1000
+        # open models through the Hugging Face router (HF_TOKEN in the environment or the cached login);
+        # Llama loops on blank lines when the provider enforces the schema, hence --schema-in-prompt
 Responses are cached in --out (default ~/Documents/satp-event-splitting, outside the
 repository: it holds SATP text), so reruns only call the API for missing reports.
 """
@@ -25,11 +31,12 @@ import itertools
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
-from openai import OpenAI
+from openai import APIConnectionError, InternalServerError, OpenAI, RateLimitError
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", default="gpt-4o-mini")
@@ -42,10 +49,16 @@ ap.add_argument("--singles", choices=["original", "fresh"], default="original",
                 help="original: the 400 single-incident reports of the first test; fresh: 400 others, "
                      "never looked at while writing prompts")
 ap.add_argument("--reasoning", default="low", help="reasoning effort for reasoning models (gpt-5.x, o-series)")
+ap.add_argument("--provider", help="Hugging Face Inference Provider (e.g. deepinfra); omit for OpenAI")
+ap.add_argument("--threads", type=int, default=8)
+ap.add_argument("--max-tokens", type=int, help="cap on reply tokens, so a model that loops stops (e.g. 1000)")
+ap.add_argument("--schema-in-prompt", action="store_true",
+                help="give the JSON schema in the prompt and check replies here, instead of having the provider "
+                     "enforce it: enforced schemas let Llama-3.3 loop on blank lines (9-75%% of replies, by provider)")
 ap.add_argument("--limit", type=int, help="only the first N reports of the shuffled sample")
 ap.add_argument("--out", type=Path, default=Path("~/Documents/satp-event-splitting"))
 args = ap.parse_args()
-OUT = args.out.expanduser() / (f"{args.model}-{args.prompt}" + ("-fresh" if args.singles == "fresh" else ""))
+OUT = args.out.expanduser() / (f"{args.model.split('/')[-1]}-{args.prompt}" + ("-fresh" if args.singles == "fresh" else ""))
 REASONING = args.model.startswith(("gpt-5", "o1", "o3", "o4"))
 (OUT / "responses").mkdir(parents=True, exist_ok=True)
 
@@ -180,7 +193,28 @@ if args.prompt in ("v3", "v4"):  # acting sides first, so the model reasons befo
         "incidents": SCHEMA["schema"]["properties"]["incidents"],
     }
 
-client = OpenAI()
+if args.provider:  # the HF router speaks the OpenAI chat API
+    token = os.environ.get("HF_TOKEN") or (Path.home() / ".cache/huggingface/token").read_text().strip()
+    client = OpenAI(base_url="https://router.huggingface.co/v1", api_key=token)
+    MODEL = f"{args.model}:{args.provider}"
+else:
+    client = OpenAI()
+    MODEL = args.model
+
+
+def extract_json(text):
+    """The JSON object in a reply, without code fences or text around it."""
+    return text[text.index("{"):text.rindex("}") + 1] if text and "{" in text else (text or "")
+
+
+def follows_schema(c):
+    """Check a free-written reply against SCHEMA: the labels must come from the codebook lists."""
+    actions = set(ACTIONS.values())
+    return isinstance(c, dict) and isinstance(c.get("incidents"), list) and all(
+        isinstance(i, dict) and isinstance(i.get("text"), str) and i.get("perpetrator") in PERPETRATORS
+        and isinstance(i.get("actions"), list) and set(i["actions"]) <= actions
+        and (i.get("district") is None or isinstance(i["district"], str))
+        for i in c["incidents"])
 
 
 def call(row):
@@ -188,20 +222,41 @@ def call(row):
     if path.exists():
         return json.loads(path.read_text())
     settings = {"reasoning_effort": args.reasoning} if REASONING else {"temperature": 0}
-    r = client.chat.completions.create(
-        model=args.model, **settings,
-        response_format={"type": "json_schema", "json_schema": SCHEMA},
-        messages=[{"role": "system", "content": SYSTEM},
-                  {"role": "user", "content": f"Report:\n{row.text}"}],
-    )
-    content = json.loads(r.choices[0].message.content)
-    out = {"incidents": content["incidents"], "acting_sides": content.get("acting_sides"),
-           "usage": {"input": r.usage.prompt_tokens, "output": r.usage.completion_tokens}}
+    if args.max_tokens:
+        settings["max_tokens"] = args.max_tokens
+    if args.schema_in_prompt:
+        system = SYSTEM + ("\n\nReply with one JSON object and no other text. It must follow this JSON schema:\n"
+                           + json.dumps(SCHEMA["schema"]))
+    else:
+        settings["response_format"] = {"type": "json_schema", "json_schema": SCHEMA}
+        system = SYSTEM
+    for attempt in range(8):  # shared provider pools get overloaded (429): wait and try again
+        try:
+            r = client.chat.completions.create(
+                model=MODEL, **settings,
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": f"Report:\n{row.text}"}],
+            )
+            break
+        except (RateLimitError, InternalServerError, APIConnectionError):
+            if attempt == 7:
+                raise
+            time.sleep(15 * (attempt + 1))
+    usage = {"input": r.usage.prompt_tokens, "output": r.usage.completion_tokens}
+    try:  # a reply that loops until the token cap, or is otherwise not valid JSON, is a failure:
+        content = json.loads(extract_json(r.choices[0].message.content))  # zero incidents, wrong on every count
+        if not follows_schema(content):
+            raise TypeError("reply does not follow the schema")
+        out = {"incidents": content["incidents"], "acting_sides": content.get("acting_sides"), "usage": usage}
+    except (json.JSONDecodeError, KeyError, TypeError):
+        tail = (r.choices[0].message.content or "")[-300:]  # how the reply ended, to see where it looped
+        out = {"incidents": [], "acting_sides": None, "usage": usage, "failed": "length" if r.choices[0].finish_reason == "length" else "invalid",
+               "tail": tail}
     path.write_text(json.dumps(out, indent=1))
     return out
 
 
-with ThreadPoolExecutor(8) as pool:
+with ThreadPoolExecutor(args.threads) as pool:
     responses = list(pool.map(call, sample.itertuples()))
 sample["predicted"] = [len(r["incidents"]) for r in responses]
 
@@ -227,7 +282,7 @@ def match_rows(rows, incidents):
 
 
 quotes = [norm(inc["text"]) in norm(text) for text, r in zip(sample.text, responses) for inc in r["incidents"]]
-result = {"model": args.model, "prompt": args.prompt, "singles": args.singles, "reports": len(sample)}
+result = {"model": args.model, "provider": args.provider or "openai", "prompt": args.prompt, "singles": args.singles, "reports": len(sample)}
 for group in ("multi", "single"):
     g = sample[sample.group == group]
     result[group] = {
@@ -259,6 +314,7 @@ result["multi_right_count_rows"] = {
 # what counts in practice: about 4% of SATP reports are multi-incident (397 of ~10,300),
 # so leaving every report whole is right for about 96%
 result["right_at_4pct_multi"] = round(0.96 * result["single"]["count_right"] + 0.04 * result["multi"]["count_right"], 3)
+result["failed_replies"] = sum(1 for r in responses if r.get("failed"))
 result["quotes_verbatim"] = round(sum(quotes) / max(len(quotes), 1), 3)
 tokens = [sum(r.get("usage", {}).get(k, 0) for r in responses) for k in ("input", "output")]
 result["tokens"] = {"input": tokens[0], "output": tokens[1]}

@@ -2,6 +2,17 @@
 
 Coders coded 397 SATP reports as more than one incident (808 rows; `data/satp_duplicates.csv`). These reports are excluded from the classification and count models, but new SATP entries will keep bundling incidents. `split_test.py` asks an LLM to return the list of incidents in a report, each with the exact text that reports it, its perpetrator, actions and district, and scores the result against the coders' rows.
 
+## Samples
+
+Each run codes 797 reports, shuffled together so the model cannot tell the two kinds apart:
+
+| Sample | Multi-incident reports | Single-incident reports | Flag |
+|---|---|---|---|
+| Original | all 397 (`data/satp_duplicates.csv`) | 400 random (`data/satp_clean.csv`, seed 42) | `--singles original` (default) |
+| Fresh | the same 397 | 400 others, none in the original 400 (seed 43) | `--singles fresh` |
+
+The multi-incident reports are the same in both. Only the single-incident reports change, so the fresh sample checks whether prompts v2–v4, written after reading misses in the original sample, still leave unseen single reports whole.
+
 ## Preliminary test, December 13, 2026 (GPT-4o-mini, temperature 0)
 
 Reports: the 397 multi-incident reports and 400 random single-incident reports (`data/satp_clean.csv`, seed 42), shuffled together. Expected count for a multi-incident report = its distinct coded rows (389 have 2 or more; 8 have identical rows and count as one).
@@ -45,18 +56,20 @@ Prompts:
 - **v4:** v3 plus: an exchange of fire is one action by one side; no planted-bomb example; split only when clearly separate, and one incident when in doubt.
 - **Fresh single-incident reports:** v2–v4 were written after reading misses in the first sample, so v4 was also scored on 400 single-incident reports never looked at (`--singles fresh`, seed 43).
 
-| v4, full sample | GPT-4.1 | GPT-5.4-mini (reasoning low) |
-|---|---|---|
-| Multi-incident reports with the right count | 56% | 51% |
-| Single-incident reports left whole, original 400 | 92% | 92% |
-| Single-incident reports left whole, fresh 400 | 90% | 92% |
-| Right at a 4% multi-incident rate (fresh) | 88% | 90% |
-| Coder rows matched (perpetrator, action, district) | 84% | 84% |
+| v4, full sample | GPT-4.1 | GPT-5.4-mini (reasoning low) | Qwen3.8-27B (reasoning) | Llama-3.3-70B-Instruct |
+|---|---|---|---|---|
+| Multi-incident reports with the right count | 56% | 51% | 57% | 64% |
+| Single-incident reports left whole, original 400 | 92% | 92% | not run | 80% |
+| Single-incident reports left whole, fresh 400 | 90% | 92% | 92% | 74% |
+| Right at a 4% multi-incident rate (fresh) | 88% | 90% | 90% | 74% |
+| Coder rows matched (perpetrator, action, district) | 84% | 84% | 84% | 81% |
+
+**Open-weight models** (Hugging Face Inference Providers, `--provider`). Qwen3.8-27B ran on near-ai with its reasoning on; it ties GPT-5.4-mini, at about $3 for the fresh sample, nearly all of it hidden reasoning tokens (~2,800 per report). Llama-3.3-70B-Instruct (the model the app uses for high death counts) finds the most multi-incident reports but splits a quarter of the unseen single ones, so it scores lowest. With the schema enforced by the provider, Llama loops on blank lines until the token cap in 9% (DeepInfra) to 75% (CoreWeave) of replies, so it ran on CoreWeave with `--schema-in-prompt --max-tokens 1000`: the schema is in the instructions and the script checks each reply. 20 of 1,594 replies (1.3%) failed the check, mostly with actions outside the codebook ("Investigation", "Patrol", "Raid"); they count as wrong. Cost: about $1.40 for both samples.
 
 GPT-5.5 and GPT-4.1 looked better on the 40-report pilot (91% left whole) than on the full samples, so the pilot was too small to judge. GPT-5.5 was not run in full (about $16 at $5/$30 per million tokens, for no gain in the pilot).
 
 **Keeping only clear-cut splits** (from the saved answers, no new calls): accepting a split only when the pieces are in different districts leaves 98–99% of single-incident reports whole but gets only 14–17% of multi-incident reports right (95% overall); only when the report's wording signals it ("separate", "in another incident", ...) leaves 99–100% whole and gets 9% (96%, a tie with not splitting).
 
-**Conclusion, December 14: still not worth it; code each SATP entry whole.** Every variant is at or below the 96% from leaving reports whole. Some "over-splits" are probably coder under-splits (one report says "in two separate incidents" but was coded as one; #29), which a review of the single-incident splits could settle. Reports that come back with no incident (a truncated summary) should be kept whole. Cost of this round: about $9.
+**Conclusion, December 14: still not worth it; code each SATP entry whole.** Every variant and model is at or below the 96% from leaving reports whole. Some "over-splits" are probably coder under-splits (one report says "in two separate incidents" but was coded as one; #29), which a review of the single-incident splits could settle. Reports that come back with no incident (a truncated summary) should be kept whole. Cost of this round: about $9, plus about $5 for the open-weight models (including the looping DeepInfra replies).
 
 Responses and per-report counts are kept outside the repository (`~/Documents/satp-event-splitting/`), since they hold SATP text.
