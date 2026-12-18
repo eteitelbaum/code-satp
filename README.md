@@ -5,12 +5,12 @@
 > | Repository | What moved there |
 > |---|---|
 > | [satp-data](https://github.com/gw-code-satp/satp-data) | the coded data (with the date and summary corrections from the branch `ready-to-resume-ai-assisted-labeling`), codebook, scraper, event-splitting test |
-> | [satp-classification](https://github.com/gw-code-satp/satp-classification) | `papers/classification`, `models/classification-models` |
-> | [satp-death-counts](https://github.com/gw-code-satp/satp-death-counts) | `papers/death-counts`, `models/count-models` |
-> | [satp-geocoding](https://github.com/gw-code-satp/satp-geocoding) | `location-labeling`, `models/location-models`, `papers/location-extraction`, `village-matching` (from the branch `ready-to-resume-ai-assisted-labeling`) |
+> | [satp-classification](https://github.com/gw-code-satp/satp-classification) | `papers/classification`, `models/classification-models`, `presentations/classification-models` |
+> | [satp-death-counts](https://github.com/gw-code-satp/satp-death-counts) | `papers/death-counts`, `models/count-models`, `presentations/death-counts-apsa`, `presentations/extraction-models-pssi`, `presentations/gw-coders-presi` |
+> | [satp-geocoding](https://github.com/gw-code-satp/satp-geocoding) | `location-labeling`, `models/location-models`, `papers/location-extraction`, `presentations/location-extraction`, `village-matching` (from the branch `ready-to-resume-ai-assisted-labeling`) |
 > | [maoist-conflict-monitor](https://github.com/gw-code-satp/maoist-conflict-monitor) | the app that serves the models |
 >
-> Open issues moved to those repositories, and their old links redirect. The student-built inference apps (`hugging-face-hosting-inference/`, `streamlit-app/`), the presentations and the legacy notebooks stay here. The Colab notebooks that clone this repository keep working.
+> Open issues moved to those repositories, and their old links redirect. The student-built inference apps (`hugging-face-hosting-inference/`, `streamlit-app/`) and the legacy notebooks stay here; the presentations were copied to the paper repositories on 18 December 2026 and remain here too. The Colab notebooks that clone this repository keep working.
 
 Code and data for automatically coding conflict events from the [South Asia Terrorism Portal](https://www.satp.org) (SATP). We fine-tune language models on a hand-coded corpus of about 10,000 incident reports from India's Maoist insurgency (2005–2016) and compare what the models produce with what human coders produced.
 
